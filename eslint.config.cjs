@@ -9,21 +9,23 @@ module.exports = [
     {
         files: ['assets/**/*.js'],
         languageOptions: {
-            ecmaVersion: 5,
+            ecmaVersion: 'latest',
             sourceType: 'script',
             globals: globals.browser
         },
         rules: {
             indent: ['error', 4],
-            'linebreak-style': ['error', 'windows'],
+            'linebreak-style': ['error', 'unix'],
             quotes: ['error', 'single'],
-            semi: ['error', 'always']
+            semi: ['error', 'always'],
+            'no-var': 'error',
+            'prefer-const': 'error'
         }
     },
     {
         files: ['gulpfile.js'],
         languageOptions: {
-            ecmaVersion: 2021,
+            ecmaVersion: 'latest',
             sourceType: 'script',
             globals: globals.node
         }

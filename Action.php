@@ -40,6 +40,7 @@ class ExSearch_Action extends Widget_Abstract_Contents implements Widget_Interfa
 
             $key = isset($_GET['key']) ? trim($_GET['key']) : '';
             if (empty($key)) {
+                header('Cache-Control: no-store');
                 echo json_encode(array());
                 return;
             }
@@ -50,7 +51,17 @@ class ExSearch_Action extends Widget_Abstract_Contents implements Widget_Interfa
                     ->limit(1));
 
             if (empty($row) || empty($row['data'])) {
+                header('Cache-Control: no-store');
                 echo json_encode(array());
+                return;
+            }
+
+            $etag = '"' . $row['key'] . '"';
+            header('ETag: ' . $etag);
+            header('Cache-Control: public, max-age=31536000, immutable');
+
+            if (isset($_SERVER['HTTP_IF_NONE_MATCH']) && trim($_SERVER['HTTP_IF_NONE_MATCH']) === $etag) {
+                $this->response->setStatus(304);
                 return;
             }
 

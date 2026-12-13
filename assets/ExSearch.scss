@@ -155,10 +155,40 @@ body.theme-dark {
     padding: 0.25rem 0 0.75rem;
 }
 
+.ins-search-status {
+    padding: 1.5rem;
+    font-size: 14px;
+    line-height: 1.6;
+    text-align: center;
+    color: $ins-text-grey;
+}
+
+.ins-search-retry {
+    margin-left: 0.5rem;
+    padding: 0;
+    border: none;
+    background: none;
+    color: $ins-background-blue;
+    font-size: inherit;
+    cursor: pointer;
+
+    &:hover {
+        text-decoration: underline;
+    }
+}
+
 body.theme-dark {
     .ins-section-container {
         color: #fff;
         background: #2d2d2d !important;
+    }
+
+    .ins-search-status {
+        color: #ccc;
+    }
+
+    .ins-search-retry {
+        color: #69a7eb;
     }
 }
 

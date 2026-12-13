@@ -8,7 +8,7 @@
  * 
  * @package ExSearch
  * @author 熊猫小A
- * @version 1.0
+ * @version 1.1.0
  * @link https://www.imalan.cn
  */
 use Typecho\Widget;
@@ -44,7 +44,7 @@ class ExSearch_Plugin implements Typecho_Plugin_Interface
                 `key` char(32) not null,
                 `data` longtext,
                 primary key (`id`)
-            ) default charset=utf8';
+            ) default charset=utf8mb4';
  
             $sqls = explode(';', $sql);
             foreach ($sqls as $sql) {
@@ -133,20 +133,29 @@ class ExSearch_Plugin implements Typecho_Plugin_Interface
         self::clean();
 
         // 获取搜索范围配置，query 对应内容
-        $cache = array();
-        $cache['posts'] = self::build('post');
-        $cache['pages'] = self::build('page');
+        $postsData = self::buildContents('post');
+        $pagesData = self::buildContents('page');
+        $metas = self::buildMetas($postsData['cids']);
 
-        $cache = json_encode($cache);
-        $md5 = md5($cache);
+        $cache = array(
+            'posts' => $postsData['items'],
+            'pages' => $pagesData['items'],
+            'categories' => $metas['categories'],
+            'tags' => $metas['tags']
+        );
+
+        $json = json_encode($cache, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        if ($json === false) {
+            throw new Typecho_Plugin_Exception('ExSearch 索引编码失败', 1);
+        }
+        $md5 = md5($json);
 
         if(Helper::options()->plugin('ExSearch')->static == 'true')
         {
-            $code = file_put_contents(__DIR__.'/cache/cache-'.$md5.'.json', $cache);
-            if($code < 1)
+            $code = file_put_contents(__DIR__.'/cache/cache-'.$md5.'.json', $json);
+            if($code === false || $code < 1)
             {
                 throw new Typecho_Plugin_Exception('ExSearch 索引写入失败，请保证缓存目录可写', 1);
-                exit(1);
             }
             $db->query($db->insert('table.exsearch')->rows(array(
                 'key' => $md5,
@@ -155,9 +164,12 @@ class ExSearch_Plugin implements Typecho_Plugin_Interface
         }
         else
         {
+            $dbData = preg_replace_callback('/[\x{10000}-\x{10FFFF}]/u', function ($match) {
+                return substr(json_encode($match[0]), 1, -1);
+            }, $json);
             $db->query($db->insert('table.exsearch')->rows(array(
                 'key' => $md5,
-                'data' => $cache
+                'data' => $dbData
             )));
         }
     }
@@ -184,12 +196,30 @@ class ExSearch_Plugin implements Typecho_Plugin_Interface
     }
 
     /**
-     * 生成对象
-     * 
+     * 清洗正文 HTML 为紧凑纯文本
+     *
      * @access private
+     * @param string $html
+     * @return string
+     */
+    private static function cleanText($html)
+    {
+        $text = preg_replace('/<(script|style)\b[^>]*>.*?<\/\1>/is', ' ', (string) $html);
+        $text = preg_replace('/<\/?(?:p|div|br|li|tr|td|th|h[1-6]|blockquote|pre|hr)\b[^>]*>/i', ' ', $text);
+        $text = strip_tags($text);
+        $text = html_entity_decode($text, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+        $text = preg_replace('/[\x{00A0}\s]+/u', ' ', $text);
+        return trim($text);
+    }
+
+    /**
+     * 生成文章或页面索引
+     *
+     * @access private
+     * @param string $type
      * @return array
      */
-    private static function build($type)
+    private static function buildContents($type)
     {
         $db = Typecho_Db::get();
         $rows = $db->fetchAll($db->select()->from('table.contents')
@@ -197,51 +227,74 @@ class ExSearch_Plugin implements Typecho_Plugin_Interface
                 ->where('table.contents.status = ?', 'publish')
                 ->where('table.contents.password IS NULL')
                 ->order('table.contents.created', Typecho_Db::SORT_DESC));
-        $cache = array();
+        $items = array();
+        $cids = array();
         foreach ($rows as $row) {
             $widget = self::widget('Contents', $row['cid']);
-            $item = array(
+            $items[] = array(
                 'title' => $row['title'],
-                'date' => date('c', $row['created']),
                 'path' => $widget->permalink,
-                'text' => strip_tags($widget->content)
+                'text' => self::cleanText($widget->content)
             );
-
-            if($type == 'post')
-            {
-                // 分类与标签
-                $tags = array();
-                $cates = array();
-                $mids = $db->fetchAll($db->select()->from('table.relationships')
-                        ->where('table.relationships.cid = ?', $row['cid']));
-
-                foreach ($mids as $mid) {
-                    $mid = $mid['mid'];
-                    $meta = self::widget('Metas', $mid);
-                    if($meta->type == 'category')
-                    {
-                        $cates[] = array(
-                            'name' => $meta->name,
-                            'slug' => $meta->slug,
-                            'permalink' => $meta->permalink
-                        );
-                    }
-                    if($meta->type == 'tag')
-                    {
-                        $tags[] = array(
-                            'name' => $meta->name,
-                            'slug' => $meta->slug,
-                            'permalink' => $meta->permalink
-                        );
-                    }
-                }
-                $item['tags'] = $tags;
-                $item['categories'] = $cates;
-            }
-
-            $cache[]=$item;
+            $cids[] = (int) $row['cid'];
         }
-        return $cache;
+        return array(
+            'items' => $items,
+            'cids' => $cids
+        );
+    }
+
+    /**
+     * 生成去重后的分类与标签索引
+     *
+     * @access private
+     * @param array $cids
+     * @return array
+     */
+    private static function buildMetas($cids)
+    {
+        $categories = array();
+        $tags = array();
+
+        if (empty($cids)) {
+            return array(
+                'categories' => $categories,
+                'tags' => $tags
+            );
+        }
+
+        $db = Typecho_Db::get();
+        $relations = $db->fetchAll($db->select('mid')->from('table.relationships')
+                ->where('table.relationships.cid IN ?', $cids));
+
+        $seen = array();
+        foreach ($relations as $relation) {
+            $mid = (int) $relation['mid'];
+            if (isset($seen[$mid])) {
+                continue;
+            }
+            $seen[$mid] = true;
+
+            $meta = self::widget('Metas', $mid);
+            if ($meta->type == 'category') {
+                $categories[] = array(
+                    'name' => $meta->name,
+                    'slug' => $meta->slug,
+                    'permalink' => $meta->permalink
+                );
+            } elseif ($meta->type == 'tag') {
+                $tags[] = array(
+                    'name' => $meta->name,
+                    'slug' => $meta->slug,
+                    'permalink' => $meta->permalink
+                );
+            }
+        }
+
+        return array(
+            'categories' => $categories,
+            'tags' => $tags
+        );
     }
 
     /**

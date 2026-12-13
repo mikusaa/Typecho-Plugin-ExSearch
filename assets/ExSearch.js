@@ -1,66 +1,83 @@
 console.log(' %c ExSearch %c https://blog.imalan.cn/archives/261/ ', 'color: #fadfa3; background: #23b7e5; padding:5px;', 'background: #1c2b36; padding:5px;');
 
-(function (window, document) {
+(() => {
     if (window.__ExSearchInitialized) {
         return;
     }
     window.__ExSearchInitialized = true;
 
-    var CONFIG = {
+    const CONFIG = {
         TRANSLATION: {
             POSTS: '文章',
             PAGES: '页面',
             CATEGORIES: '分类',
             TAGS: '标签',
-            UNTITLED: '（未命名）'
+            UNTITLED: '（未命名）',
+            LOADING: '正在加载搜索索引...',
+            LOAD_FAILED: '搜索索引加载失败',
+            RETRY: '点击重试',
+            EMPTY: '未找到匹配结果'
         },
-        ROOT_URL: (window.ExSearchConfig && window.ExSearchConfig.root) || '',
-        CONTENT_URL: (window.ExSearchConfig && window.ExSearchConfig.api) || ''
+        ROOT_URL: window.ExSearchConfig?.root || '',
+        CONTENT_URL: window.ExSearchConfig?.api || '',
+        EMPTY_LIMIT: {
+            POSTS: 10,
+            PAGES: 10,
+            CATEGORIES: 20,
+            TAGS: 20
+        },
+        DEBOUNCE_MS: 120
     };
 
-    var main = document.querySelector('.ins-search');
+    let main = document.querySelector('.ins-search');
     if (!main) {
         main = document.createElement('div');
         main.className = 'ins-search';
-        main.innerHTML = '' +
-            '<div class="ins-search-overlay"></div>' +
-            '<div class="ins-search-container">' +
-                '<div class="ins-search-container-wrapper">' +
-                    '<div class="ins-input-wrapper">' +
-                        '<input type="text" class="ins-search-input" placeholder="搜索点什么吧..." />' +
-                        '<span class="ins-close ins-selectable"><i class="iconfont icon-close"></i></span>' +
-                    '</div>' +
-                    '<div class="ins-section-wrapper">' +
-                        '<div class="ins-section-container"></div>' +
-                    '</div>' +
-                '</div>' +
-            '</div>';
+        main.innerHTML = `
+            <div class="ins-search-overlay"></div>
+            <div class="ins-search-container">
+                <div class="ins-search-container-wrapper">
+                    <div class="ins-input-wrapper">
+                        <input type="text" class="ins-search-input" placeholder="搜索点什么吧..." />
+                        <span class="ins-close ins-selectable"><i class="iconfont icon-close"></i></span>
+                    </div>
+                    <div class="ins-section-wrapper">
+                        <div class="ins-section-container"></div>
+                    </div>
+                </div>
+            </div>
+        `.trim();
         document.body.appendChild(main);
     }
 
-    var input = main.querySelector('.ins-search-input');
-    var wrapper = main.querySelector('.ins-section-wrapper');
-    var container = main.querySelector('.ins-section-container');
+    const input = main.querySelector('.ins-search-input');
+    const wrapper = main.querySelector('.ins-section-wrapper');
+    const container = main.querySelector('.ins-section-container');
 
     if (!input || !wrapper || !container) {
         return;
     }
 
-    var searchJSON = {
+    let searchData = {
         posts: [],
-        pages: []
+        pages: [],
+        categories: [],
+        tags: []
     };
+    let loadState = 'idle';
+    let isComposing = false;
+    let searchTimer = null;
 
-    var ModalHelper = {
+    const ModalHelper = {
         scrollTop: 0,
-        beforeModal: function () {
-            var scrollingElement = document.scrollingElement || document.documentElement;
+        beforeModal() {
+            const scrollingElement = document.scrollingElement || document.documentElement;
             ModalHelper.scrollTop = scrollingElement ? scrollingElement.scrollTop : 0;
             document.body.classList.add('es-modal-open');
-            document.body.style.top = -ModalHelper.scrollTop + 'px';
+            document.body.style.top = `${-ModalHelper.scrollTop}px`;
         },
-        closeModal: function () {
-            var scrollingElement = document.scrollingElement || document.documentElement;
+        closeModal() {
+            const scrollingElement = document.scrollingElement || document.documentElement;
             document.body.classList.remove('es-modal-open');
             document.body.style.top = '';
             if (scrollingElement) {
@@ -77,12 +94,8 @@ console.log(' %c ExSearch %c https://blog.imalan.cn/archives/261/ ', 'color: #fa
             return {
                 length: 0,
                 el: null,
-                attr: function () {
-                    return undefined;
-                },
-                get: function () {
-                    return undefined;
-                }
+                attr: () => undefined,
+                get: () => undefined
             };
         }
 
@@ -94,42 +107,76 @@ console.log(' %c ExSearch %c https://blog.imalan.cn/archives/261/ ', 'color: #fa
             0: element,
             length: 1,
             el: element,
-            attr: function (name) {
-                return element.getAttribute(name);
-            },
-            get: function (index) {
-                return index === 0 ? element : undefined;
-            }
+            attr: (name) => element.getAttribute(name),
+            get: (index) => (index === 0 ? element : undefined)
         };
     }
 
     function getClosest(target, selector) {
-        var element = target;
-        if (!element) {
-            return null;
-        }
-        if (element.nodeType !== 1) {
-            element = element.parentElement;
-        }
-        if (!element || typeof element.closest !== 'function') {
-            return null;
-        }
-        return element.closest(selector);
+        const element = target?.nodeType === 1 ? target : target?.parentElement;
+        return element?.closest?.(selector) ?? null;
     }
 
     function parseKeywords(keywords) {
-        return String(keywords || '').split(' ').filter(function (keyword) {
-            return !!keyword;
-        }).map(function (keyword) {
-            return keyword.toUpperCase();
-        });
+        return String(keywords || '')
+            .split(/\s+/)
+            .filter(Boolean)
+            .map((keyword) => keyword.toUpperCase());
+    }
+
+    function escapeRegExp(str) {
+        return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    }
+
+    function extractToSet(json, key) {
+        const values = new Map();
+        const entries = [...(json.pages || []), ...(json.posts || [])];
+
+        for (const entry of entries) {
+            if (!Array.isArray(entry[key])) {
+                continue;
+            }
+            for (const item of entry[key]) {
+                values.set(item.name, item);
+            }
+        }
+
+        return Array.from(values.values());
+    }
+
+    function normalizeSearchData(json) {
+        const source = json && typeof json === 'object' ? json : {};
+        return {
+            posts: Array.isArray(source.posts) ? source.posts : [],
+            pages: Array.isArray(source.pages) ? source.pages : [],
+            categories: Array.isArray(source.categories) ? source.categories : extractToSet(source, 'categories'),
+            tags: Array.isArray(source.tags) ? source.tags : extractToSet(source, 'tags')
+        };
+    }
+
+    function renderStatus(message, showRetry) {
+        const statusElem = document.createElement('div');
+
+        container.innerHTML = '';
+        statusElem.className = 'ins-search-status';
+        statusElem.appendChild(document.createTextNode(message));
+
+        if (showRetry) {
+            const retryBtn = document.createElement('button');
+            retryBtn.type = 'button';
+            retryBtn.className = 'ins-search-retry';
+            retryBtn.textContent = CONFIG.TRANSLATION.RETRY;
+            statusElem.appendChild(retryBtn);
+        }
+
+        container.appendChild(statusElem);
     }
 
     function section(title) {
-        var sectionElem = document.createElement('section');
+        const sectionElem = document.createElement('section');
         sectionElem.className = 'ins-section';
 
-        var header = document.createElement('div');
+        const header = document.createElement('div');
         header.className = 'ins-section-header';
         header.textContent = title;
 
@@ -137,22 +184,22 @@ console.log(' %c ExSearch %c https://blog.imalan.cn/archives/261/ ', 'color: #fa
         return sectionElem;
     }
 
-    function searchItem(icon, title, slug, preview, url) {
-        var item = document.createElement('div');
+    function searchItem(icon, title, slug, previewNode, url) {
+        const item = document.createElement('div');
         item.className = 'ins-selectable ins-search-item';
         item.setAttribute('data-url', url || '');
 
-        var header = document.createElement('div');
+        const header = document.createElement('div');
         header.className = 'header';
 
-        var iconElem = document.createElement('i');
-        iconElem.className = 'iconfont icon-' + icon;
+        const iconElem = document.createElement('i');
+        iconElem.className = `iconfont icon-${icon}`;
         header.appendChild(iconElem);
 
         header.appendChild(document.createTextNode(title != null && title !== '' ? title : CONFIG.TRANSLATION.UNTITLED));
 
         if (slug) {
-            var slugElem = document.createElement('span');
+            const slugElem = document.createElement('span');
             slugElem.className = 'ins-slug';
             slugElem.textContent = slug;
             header.appendChild(slugElem);
@@ -160,220 +207,204 @@ console.log(' %c ExSearch %c https://blog.imalan.cn/archives/261/ ', 'color: #fa
 
         item.appendChild(header);
 
-        if (preview) {
-            var previewElem = document.createElement('p');
+        if (previewNode) {
+            const previewElem = document.createElement('p');
             previewElem.className = 'ins-search-preview';
-            previewElem.innerHTML = preview;
+            previewElem.appendChild(previewNode);
             item.appendChild(previewElem);
         }
 
         return item;
     }
 
-    function sectionFactory(keywords, type, array) {
-        var sectionTitle;
-        var searchItems;
-        var keywordArray = parseKeywords(keywords);
-        var sec;
-        var i;
+    function getFirstOccur(text, keywordArray) {
+        const upperText = text.toUpperCase();
+        let minIndex = -1;
 
+        for (const keyword of keywordArray) {
+            const idx = upperText.indexOf(keyword);
+            if (idx > -1 && (minIndex === -1 || idx < minIndex)) {
+                minIndex = idx;
+            }
+        }
+
+        return minIndex;
+    }
+
+    function createPreviewFragment(text, keywordArray) {
+        const rawText = String(text || '');
+        if (!rawText) {
+            return null;
+        }
+
+        const fragment = document.createDocumentFragment();
+        const firstOccur = keywordArray.length ? getFirstOccur(rawText, keywordArray) : -1;
+        const start = firstOccur > 20 ? firstOccur - 20 : 0;
+        const end = start + 100;
+        let snippet = rawText.slice(start, end);
+
+        if (start > 0) {
+            snippet = `...${snippet}`;
+        }
+        if (end < rawText.length) {
+            snippet = `${snippet}...`;
+        }
+
+        if (!keywordArray.length) {
+            fragment.appendChild(document.createTextNode(snippet));
+            return fragment;
+        }
+
+        const sortedKeywords = [...keywordArray].sort((a, b) => b.length - a.length);
+        const pattern = new RegExp(`(${sortedKeywords.map(escapeRegExp).join('|')})`, 'gi');
+        const parts = snippet.split(pattern);
+
+        for (let i = 0; i < parts.length; i++) {
+            const part = parts[i];
+            if (!part) {
+                continue;
+            }
+            if (i % 2 === 1) {
+                const mark = document.createElement('mark');
+                mark.className = 'search-keyword';
+                mark.textContent = part;
+                fragment.appendChild(mark);
+            } else {
+                fragment.appendChild(document.createTextNode(part));
+            }
+        }
+
+        return fragment;
+    }
+
+    function sectionFactory(keywordArray, type, array) {
         if (!array || array.length === 0) {
             return null;
         }
 
-        sectionTitle = CONFIG.TRANSLATION[type];
+        const sectionTitle = CONFIG.TRANSLATION[type];
+        let searchItems;
 
         switch (type) {
         case 'POSTS':
         case 'PAGES':
-            searchItems = array.map(function (item) {
-                var firstOccur = item.firstOccur > 20 ? item.firstOccur - 20 : 0;
-                var preview = '';
-                delete item.firstOccur;
-
-                keywordArray.forEach(function (keyword) {
-                    var regS = new RegExp(keyword, 'gi');
-                    preview = item.text.replace(regS, '<mark class="search-keyword"> ' + keyword + ' </mark>');
-                });
-
-                preview = preview ? preview.slice(firstOccur, firstOccur + 80) : item.text.slice(0, 80);
-                return searchItem('file', item.title, null, preview, CONFIG.ROOT_URL + item.path);
+            searchItems = array.map((item) => {
+                const previewNode = createPreviewFragment(item.text, keywordArray);
+                return searchItem('file', item.title, null, previewNode, CONFIG.ROOT_URL + item.path);
             });
             break;
 
         case 'CATEGORIES':
         case 'TAGS':
-            searchItems = array.map(function (item) {
-                return searchItem(type === 'CATEGORIES' ? 'folder' : 'tag', item.name, item.slug, null, item.permalink);
-            });
+            searchItems = array.map((item) => searchItem(
+                type === 'CATEGORIES' ? 'folder' : 'tag',
+                item.name,
+                item.slug,
+                null,
+                item.permalink
+            ));
             break;
 
         default:
             return null;
         }
 
-        sec = section(sectionTitle);
-        for (i = 0; i < searchItems.length; i++) {
-            sec.appendChild(searchItems[i]);
+        const sec = section(sectionTitle);
+        for (const item of searchItems) {
+            sec.appendChild(item);
         }
 
         return sec;
     }
 
-    function extractToSet(json, key) {
-        var values = {};
-        var entries = (json.pages || []).concat(json.posts || []);
-        var result = [];
-        var i;
-        var j;
-        var entry;
-
-        for (i = 0; i < entries.length; i++) {
-            entry = entries[i];
-            if (entry[key]) {
-                for (j = 0; j < entry[key].length; j++) {
-                    values[entry[key][j].name] = entry[key][j];
-                }
-            }
-        }
-
-        for (key in values) {
-            if (Object.prototype.hasOwnProperty.call(values, key)) {
-                result.push(values[key]);
-            }
-        }
-
-        return result;
+    function matchesAllKeywords(keywordArray, obj, fields) {
+        return keywordArray.every((keyword) => fields.some((field) => (
+            Object.prototype.hasOwnProperty.call(obj, field) &&
+            String(obj[field]).toUpperCase().includes(keyword)
+        )));
     }
 
-    function filter(keywords, obj, fields) {
-        var keywordArray = parseKeywords(keywords);
-        var containKeywords = keywordArray.filter(function (keyword) {
-            var containFields = fields.filter(function (field) {
-                var firstOccur;
-                if (!Object.prototype.hasOwnProperty.call(obj, field)) {
-                    return false;
-                }
+    function computeWeight(patterns, obj, fields, weights) {
+        let value = 0;
 
-                firstOccur = String(obj[field]).toUpperCase().indexOf(keyword);
-                if (firstOccur > -1) {
-                    if (field === 'text') {
-                        obj.firstOccur = firstOccur;
-                    }
-                    return true;
-                }
-
-                return false;
-            });
-
-            return containFields.length > 0;
-        });
-
-        return containKeywords.length === keywordArray.length;
-    }
-
-    function filterFactory(keywords) {
-        return {
-            POST: function (obj) {
-                return filter(keywords, obj, ['title', 'text']);
-            },
-            PAGE: function (obj) {
-                return filter(keywords, obj, ['title', 'text']);
-            },
-            CATEGORY: function (obj) {
-                return filter(keywords, obj, ['name', 'slug']);
-            },
-            TAG: function (obj) {
-                return filter(keywords, obj, ['name', 'slug']);
-            }
-        };
-    }
-
-    function weight(keywords, obj, fields, weights) {
-        var value = 0;
-        parseKeywords(keywords).forEach(function (keyword) {
-            var pattern = new RegExp(keyword, 'img');
-            fields.forEach(function (field, index) {
-                var matches;
+        for (const pattern of patterns) {
+            for (let j = 0; j < fields.length; j++) {
+                const field = fields[j];
                 if (Object.prototype.hasOwnProperty.call(obj, field)) {
-                    matches = String(obj[field]).match(pattern);
-                    value += matches ? matches.length * weights[index] : 0;
+                    const matches = String(obj[field]).match(pattern);
+                    if (matches) {
+                        value += matches.length * weights[j];
+                    }
                 }
-            });
-        });
+            }
+        }
+
         return value;
     }
 
-    function weightFactory(keywords) {
-        return {
-            POST: function (obj) {
-                return weight(keywords, obj, ['title', 'text'], [3, 1]);
-            },
-            PAGE: function (obj) {
-                return weight(keywords, obj, ['title', 'text'], [3, 1]);
-            },
-            CATEGORY: function (obj) {
-                return weight(keywords, obj, ['name', 'slug'], [1, 1]);
-            },
-            TAG: function (obj) {
-                return weight(keywords, obj, ['name', 'slug'], [1, 1]);
+    function filterAndSort(items, keywordArray, patterns, fields, weights) {
+        const scored = [];
+
+        for (const item of items) {
+            if (matchesAllKeywords(keywordArray, item, fields)) {
+                scored.push({
+                    item,
+                    score: computeWeight(patterns, item, fields, weights)
+                });
             }
-        };
+        }
+
+        scored.sort((a, b) => b.score - a.score);
+        return scored.map((entry) => entry.item);
     }
 
-    function search(json, keywords) {
-        var WEIGHTS = weightFactory(keywords);
-        var FILTERS = filterFactory(keywords);
-        var posts = json.posts || [];
-        var pages = json.pages || [];
-        var tags = extractToSet(json, 'tags');
-        var categories = extractToSet(json, 'categories');
+    function search(data, keywordArray) {
+        if (!keywordArray.length) {
+            return {
+                posts: data.posts.slice(0, CONFIG.EMPTY_LIMIT.POSTS),
+                pages: data.pages.slice(0, CONFIG.EMPTY_LIMIT.PAGES),
+                categories: data.categories.slice(0, CONFIG.EMPTY_LIMIT.CATEGORIES),
+                tags: data.tags.slice(0, CONFIG.EMPTY_LIMIT.TAGS)
+            };
+        }
+
+        const patterns = keywordArray.map((keyword) => new RegExp(escapeRegExp(keyword), 'ig'));
 
         return {
-            posts: posts.filter(FILTERS.POST).sort(function (a, b) {
-                return WEIGHTS.POST(b) - WEIGHTS.POST(a);
-            }),
-            pages: pages.filter(FILTERS.PAGE).sort(function (a, b) {
-                return WEIGHTS.PAGE(b) - WEIGHTS.PAGE(a);
-            }),
-            categories: categories.filter(FILTERS.CATEGORY).sort(function (a, b) {
-                return WEIGHTS.CATEGORY(b) - WEIGHTS.CATEGORY(a);
-            }),
-            tags: tags.filter(FILTERS.TAG).sort(function (a, b) {
-                return WEIGHTS.TAG(b) - WEIGHTS.TAG(a);
-            })
+            posts: filterAndSort(data.posts, keywordArray, patterns, ['title', 'text'], [3, 1]),
+            pages: filterAndSort(data.pages, keywordArray, patterns, ['title', 'text'], [3, 1]),
+            categories: filterAndSort(data.categories, keywordArray, patterns, ['name', 'slug'], [1, 1]),
+            tags: filterAndSort(data.tags, keywordArray, patterns, ['name', 'slug'], [1, 1])
         };
     }
 
-    function searchResultToDOM(keywords, searchResult) {
-        var key;
-        var sectionElem;
+    function searchResultToDOM(keywordArray, searchResult) {
+        const keys = ['posts', 'pages', 'categories', 'tags'];
+        let hasResult = false;
 
         container.innerHTML = '';
 
-        for (key in searchResult) {
-            if (!Object.prototype.hasOwnProperty.call(searchResult, key)) {
-                continue;
-            }
-            sectionElem = sectionFactory(keywords, key.toUpperCase(), searchResult[key]);
+        for (const key of keys) {
+            const sectionElem = sectionFactory(keywordArray, key.toUpperCase(), searchResult[key]);
             if (sectionElem) {
                 container.appendChild(sectionElem);
+                hasResult = true;
             }
+        }
+
+        if (!hasResult && keywordArray.length) {
+            renderStatus(CONFIG.TRANSLATION.EMPTY, false);
         }
     }
 
     function scrollTo(item) {
-        var wrapperHeight;
-        var itemTop;
-        var itemBottom;
-
         if (!item) {
             return;
         }
 
-        wrapperHeight = wrapper.clientHeight;
-        itemTop = item.offsetTop - wrapper.scrollTop;
-        itemBottom = item.offsetTop + item.clientHeight;
+        const wrapperHeight = wrapper.clientHeight;
+        const itemTop = item.offsetTop - wrapper.scrollTop;
+        const itemBottom = item.offsetTop + item.clientHeight;
 
         if (itemBottom > wrapperHeight + wrapper.scrollTop) {
             wrapper.scrollTop = itemBottom - wrapperHeight;
@@ -385,23 +416,13 @@ console.log(' %c ExSearch %c https://blog.imalan.cn/archives/261/ ', 'color: #fa
     }
 
     function selectItemByDiff(value) {
-        var items = Array.prototype.slice.call(container.querySelectorAll('.ins-selectable'));
-        var prevPosition = -1;
-        var i;
-        var nextPosition;
-
+        const items = Array.from(container.querySelectorAll('.ins-selectable'));
         if (!items.length) {
             return;
         }
 
-        for (i = 0; i < items.length; i++) {
-            if (items[i].classList.contains('active')) {
-                prevPosition = i;
-                break;
-            }
-        }
-
-        nextPosition = (items.length + prevPosition + value) % items.length;
+        const prevPosition = items.findIndex((item) => item.classList.contains('active'));
+        const nextPosition = (items.length + prevPosition + value) % items.length;
 
         if (prevPosition > -1) {
             items[prevPosition].classList.remove('active');
@@ -411,28 +432,20 @@ console.log(' %c ExSearch %c https://blog.imalan.cn/archives/261/ ', 'color: #fa
     }
 
     function gotoLink(item) {
-        var url;
-        if (!item) {
-            return;
-        }
-
-        url = item.getAttribute('data-url');
+        const url = item?.getAttribute('data-url');
         if (url) {
             window.location.href = url;
         }
     }
 
     function emitExSearchCall(item, eventType) {
-        var compatItem;
-        var ctx;
-
         if (typeof window.ExSearchCall !== 'function') {
             return false;
         }
 
-        compatItem = createCompatItem(item);
-        ctx = {
-            url: item ? (item.getAttribute('data-url') || '') : '',
+        const compatItem = createCompatItem(item);
+        const ctx = {
+            url: item?.getAttribute('data-url') || '',
             element: item || null,
             eventType: eventType || ''
         };
@@ -442,78 +455,119 @@ console.log(' %c ExSearch %c https://blog.imalan.cn/archives/261/ ', 'color: #fa
     }
 
     function performSearch() {
-        var keywords = input.value;
-        searchResultToDOM(keywords, search(searchJSON, keywords));
+        if (loadState !== 'loaded') {
+            return;
+        }
+        const keywordArray = parseKeywords(input.value);
+        searchResultToDOM(keywordArray, search(searchData, keywordArray));
+    }
+
+    function scheduleSearch() {
+        if (loadState !== 'loaded') {
+            return;
+        }
+        if (searchTimer) {
+            window.clearTimeout(searchTimer);
+        }
+        searchTimer = window.setTimeout(() => {
+            searchTimer = null;
+            performSearch();
+        }, CONFIG.DEBOUNCE_MS);
+    }
+
+    async function loadJSON(force) {
+        if (!CONFIG.CONTENT_URL) {
+            loadState = 'error';
+            renderStatus(CONFIG.TRANSLATION.LOAD_FAILED, false);
+            return;
+        }
+
+        if (loadState === 'loading' || (loadState === 'loaded' && !force)) {
+            return;
+        }
+
+        loadState = 'loading';
+        renderStatus(CONFIG.TRANSLATION.LOADING, false);
+
+        try {
+            const resp = await fetch(CONFIG.CONTENT_URL, { credentials: 'same-origin' });
+            if (!resp.ok) {
+                throw new Error('ExSearch load failed');
+            }
+            const json = await resp.json();
+            searchData = normalizeSearchData(json);
+            loadState = 'loaded';
+            performSearch();
+        } catch {
+            loadState = 'error';
+            renderStatus(CONFIG.TRANSLATION.LOAD_FAILED, true);
+        }
     }
 
     function openSearch() {
-        var scrollingElement = document.scrollingElement || document.documentElement;
-        main.classList.add('show');
-        ModalHelper.beforeModal();
-        if (scrollingElement) {
-            scrollingElement.scrollTop = 0;
+        const scrollingElement = document.scrollingElement || document.documentElement;
+        if (!main.classList.contains('show')) {
+            main.classList.add('show');
+            ModalHelper.beforeModal();
+            if (scrollingElement) {
+                scrollingElement.scrollTop = 0;
+            }
         }
         input.focus();
+
+        if (loadState === 'idle' || loadState === 'error') {
+            loadJSON(false);
+        } else if (loadState === 'loaded' && !container.children.length) {
+            performSearch();
+        }
     }
 
     function closeSearch() {
+        if (!main.classList.contains('show')) {
+            return;
+        }
         main.classList.remove('show');
         ModalHelper.closeModal();
     }
 
-    function loadJSON() {
-        if (!CONFIG.CONTENT_URL) {
-            return;
+    input.addEventListener('compositionstart', () => {
+        isComposing = true;
+    });
+
+    input.addEventListener('compositionend', () => {
+        isComposing = false;
+        scheduleSearch();
+    });
+
+    input.addEventListener('input', () => {
+        if (!isComposing) {
+            scheduleSearch();
         }
+    });
 
-        fetch(CONFIG.CONTENT_URL, { credentials: 'same-origin' })
-            .then(function (resp) {
-                if (!resp.ok) {
-                    throw new Error('ExSearch load failed');
-                }
-                return resp.json();
-            })
-            .then(function (json) {
-                searchJSON = json || { posts: [], pages: [] };
-                if (!searchJSON.posts) {
-                    searchJSON.posts = [];
-                }
-                if (!searchJSON.pages) {
-                    searchJSON.pages = [];
-                }
-                performSearch();
-
-                if (window.location.hash.trim() === '#ins-search') {
-                    openSearch();
-                }
-            })
-            .catch(function () {
-                searchJSON = { posts: [], pages: [] };
-                performSearch();
-            });
-    }
-
-    input.addEventListener('input', performSearch);
-
-    document.addEventListener('focusin', function (event) {
-        var trigger = getClosest(event.target, '.search-form-input');
+    document.addEventListener('focusin', (event) => {
+        const trigger = getClosest(event.target, '.search-form-input');
         if (trigger) {
             openSearch();
         }
     });
 
-    document.addEventListener('click', function (event) {
-        var trigger = getClosest(event.target, '.search-form-input');
-        var item;
-        var closeTarget;
-
+    document.addEventListener('click', (event) => {
+        const trigger = getClosest(event.target, '.search-form-input');
         if (trigger) {
             event.preventDefault();
             openSearch();
             return;
         }
 
-        item = getClosest(event.target, '.ins-search-item');
+        const retryBtn = getClosest(event.target, '.ins-search-retry');
+        if (retryBtn && main.contains(retryBtn)) {
+            event.preventDefault();
+            loadJSON(true);
+            return;
+        }
+
+        const item = getClosest(event.target, '.ins-search-item');
         if (item && main.contains(item)) {
             if (!emitExSearchCall(item, 'click')) {
                 gotoLink(item);
@@ -521,42 +575,42 @@ console.log(' %c ExSearch %c https://blog.imalan.cn/archives/261/ ', 'color: #fa
             return;
         }
 
-        closeTarget = getClosest(event.target, '.ins-close, .ins-search-overlay');
+        const closeTarget = getClosest(event.target, '.ins-close, .ins-search-overlay');
         if (closeTarget && main.contains(closeTarget)) {
             closeSearch();
         }
     });
 
-    document.addEventListener('keydown', function (event) {
-        var activeItem;
+    document.addEventListener('keydown', (event) => {
         if (!main.classList.contains('show')) {
             return;
         }
 
-        switch (event.keyCode) {
-        case 27:
+        switch (event.key) {
+        case 'Escape':
             closeSearch();
             break;
-        case 38:
+        case 'ArrowUp':
             event.preventDefault();
             selectItemByDiff(-1);
             break;
-        case 40:
+        case 'ArrowDown':
             event.preventDefault();
             selectItemByDiff(1);
             break;
-        case 13:
-            activeItem = container.querySelector('.ins-selectable.active');
-            if (activeItem) {
-                if (!emitExSearchCall(activeItem, 'enter')) {
-                    gotoLink(activeItem);
-                }
+        case 'Enter': {
+            const activeItem = container.querySelector('.ins-selectable.active');
+            if (activeItem && !emitExSearchCall(activeItem, 'enter')) {
+                gotoLink(activeItem);
             }
             break;
+        }
         default:
             break;
         }
     });
 
-    loadJSON();
-})(window, document);
+    if (window.location.hash.trim() === '#ins-search') {
+        openSearch();
+    }
+})();
